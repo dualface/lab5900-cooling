@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""fantui - monitor and manually control fans (nct6798, ROG STRIX X570-E).
+
+Keys: Up/Down select fan, Left/Right -/+5%, 1-9 set 10-90%, 0 set 100%,
+      m manual (hold current speed), a auto (CPU Tctl curve), q quit.
+Fans switched to manual are restored to auto on quit unless K was pressed.
+
+auto is the curve of cha-fan-curve.service. Manual mode creates
+/run/fan-curve/manual-pwmN so the service leaves that fan alone; auto removes
+it. If the service is not running, auto falls back to the BIOS curve.
+"""
+import curses
+import glob
+import os
+import sys
+import time
+
+FANS = [("CPU_FAN", 2), ("CHA_FAN1", 1)]
+MIN_PCT = {"CPU_FAN": 20}  # floor in manual mode, avoid stalling CPU cooling
+AUTO, MANUAL = "5", "1"
+STATE = "/run/fan-curve"
+HEARTBEAT_MAX_AGE = 6
+
+
+def hwmon(name, required=True):
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            if open(f"{d}/name").read().strip() == name:
+                return d
+        except OSError:
+            pass
+    if required:
+        sys.exit(f"hwmon '{name}' not found (modprobe nct6775 / k10temp?)")
+    return None
+
+
+def rd(path):
+    try:
+        return open(path).read().strip()
+    except OSError:
+        return "?"
+
+
+def wr(path, val):
+    with open(path, "w") as f:
+        f.write(str(val))
+
+
+def manual_flag(n):
+    return f"{STATE}/manual-pwm{n}"
+
+
+def curve_alive():
+    try:
+        return time.time() - os.stat(f"{STATE}/heartbeat").st_mtime < HEARTBEAT_MAX_AGE
+    except OSError:
+        return False
+
+
+def take_manual(n):
+    os.makedirs(STATE, exist_ok=True)
+    open(manual_flag(n), "w").close()
+
+
+def release(nct, n):
+    try:
+        os.unlink(manual_flag(n))
+    except FileNotFoundError:
+        pass
+    if not curve_alive():
+        wr(f"{nct}/pwm{n}_enable", AUTO)
+
+
+def mode_of(nct, n):
+    if os.path.exists(manual_flag(n)):
+        return "MANUAL"
+    if rd(f"{nct}/pwm{n}_enable") == AUTO:
+        return "BIOS"
+    return "auto" if curve_alive() else "MANUAL"
+
+
+def cpu_times():
+    try:
+        f = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+    except (OSError, ValueError):
+        return None
+    return f[3] + f[4], sum(f)
+
+
+def cpu_load(prev, cur, nthreads):
+    if not prev or not cur or cur[1] - prev[1] < nthreads * os.sysconf("SC_CLK_TCK") // 2:
+        return None
+    return 100 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1]))
+
+
+def bar(frac, width):
+    n = max(0, min(width, round(frac * width)))
+    return "█" * n + "░" * (width - n)
+
+
+def main(scr):
+    nct, k10, ec = hwmon("nct6798"), hwmon("k10temp"), hwmon("asusec", required=False)
+    writable = os.access(f"{nct}/pwm1", os.W_OK)
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN, curses.COLOR_MAGENTA), 1):
+        curses.init_pair(i, c, -1)
+    scr.timeout(1000)
+    sel, touched, keep, msg = 0, set(), False, ""
+    hist = []
+    nthreads = os.cpu_count() or 1
+    prev_cpu, load = cpu_times(), None
+
+    while True:
+        temp = int(rd(f"{k10}/temp1_input") or 0) / 1000
+        hist = (hist + [temp])[-60:]
+        scr.erase()
+        h, w = scr.getmaxyx()
+        bw = max(10, min(40, w - 40))
+        tcol = curses.color_pair(1 if temp < 60 else 2 if temp < 80 else 3)
+        scr.addstr(0, 0, "fantui", curses.A_BOLD)
+        scr.addstr(0, 8, f"  {nct}" + ("" if writable else "  [read-only: run with sudo]"), curses.color_pair(4))
+        cur_cpu = cpu_times()
+        new_load = cpu_load(prev_cpu, cur_cpu, nthreads)
+        if new_load is not None:
+            load, prev_cpu = new_load, cur_cpu
+        load1 = rd("/proc/loadavg").split()[0]
+        scr.addstr(2, 0, "CPU load ")
+        if load is None:
+            scr.addstr("  --.-% ")
+            scr.addstr(bar(0, bw), curses.color_pair(5))
+        else:
+            scr.addstr(f"{load:5.1f}%  ", curses.color_pair(5) | curses.A_BOLD)
+            scr.addstr(bar(load / 100, bw), curses.color_pair(5))
+        scr.addstr(3, 0, f"         loadavg {load1} / {nthreads} threads"[: w - 1])
+        scr.addstr(5, 0, "CPU Tctl ")
+        scr.addstr(f"{temp:5.1f}°C ", tcol | curses.A_BOLD)
+        scr.addstr(bar(temp / 100, bw), tcol)
+        scr.addstr(6, 0, f"         min {min(hist):.1f}  max {max(hist):.1f}  (last {len(hist)}s)")
+        if ec:
+            ct = int(rd(f"{ec}/temp1_input") or 0) / 1000
+            scr.addstr(7, 0, "Chipset  ")
+            scr.addstr(f"{ct:5.1f}°C ", curses.color_pair(1 if ct < 65 else 2 if ct < 80 else 3) | curses.A_BOLD)
+            scr.addstr(f" fan {rd(f'{ec}/fan1_input'):>5} rpm  (EC auto, read-only)")
+
+        for i, (label, n) in enumerate(FANS):
+            y = 9 + i * 3
+            pwm = int(rd(f"{nct}/pwm{n}") or 0)
+            mode = mode_of(nct, n)
+            attr = curses.A_REVERSE if i == sel else 0
+            scr.addstr(y, 0, f" {label:<9}", attr | curses.A_BOLD)
+            scr.addstr(f" {rd(f'{nct}/fan{n}_input'):>5} rpm  {mode:<6}",
+                       curses.color_pair(2 if mode == "MANUAL" else 1))
+            scr.addstr(y + 1, 0, f"   pwm{n} {pwm * 100 // 255:3d}% ")
+            scr.addstr(bar(pwm / 255, bw), curses.color_pair(4))
+
+        y = 9 + len(FANS) * 3
+        scr.addstr(y, 0, "↑↓ select  ←→ ±5%  1-9 10-90%  0 100%  m manual  a auto  K keep on exit  q quit"[: w - 1],
+                   curses.A_DIM)
+        if msg:
+            scr.addstr(y + 1, 0, msg[: w - 1], curses.color_pair(2))
+        scr.refresh()
+
+        try:
+            k = scr.getch()
+        except KeyboardInterrupt:
+            break
+        if k == -1:
+            continue
+        msg = ""
+        label, n = FANS[sel]
+        p = f"{nct}/pwm{n}"
+        try:
+            if k in (ord("q"), 27):
+                break
+            elif k == curses.KEY_UP:
+                sel = (sel - 1) % len(FANS)
+            elif k == curses.KEY_DOWN:
+                sel = (sel + 1) % len(FANS)
+            elif k == ord("K"):
+                keep = True
+                msg = "manual settings will be kept on exit"
+            elif k == ord("a"):
+                release(nct, n)
+                touched.discard(n)
+            else:
+                cur = int(rd(p)) * 100 / 255
+                pct = None
+                if k == ord("m"):
+                    pct = cur
+                elif k == curses.KEY_LEFT:
+                    pct = cur - 5
+                elif k == curses.KEY_RIGHT:
+                    pct = cur + 5
+                elif ord("0") <= k <= ord("9"):
+                    pct = 100 if k == ord("0") else (k - ord("0")) * 10
+                if pct is not None:
+                    floor = MIN_PCT.get(label, 0)
+                    if pct < floor:
+                        msg = f"{label} floor is {floor}%"
+                    pct = max(floor, min(100, pct))
+                    take_manual(n)
+                    wr(f"{p}_enable", MANUAL)
+                    wr(p, round(pct * 255 / 100))
+                    touched.add(n)
+        except PermissionError:
+            msg = "permission denied: run with sudo"
+
+    if not keep:
+        for n in touched:
+            try:
+                release(nct, n)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    curses.wrapper(main)

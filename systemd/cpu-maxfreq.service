@@ -1,0 +1,12 @@
+[Unit]
+Description=Limit CPU max frequency to 4.2 GHz (scaling_max_freq)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cpu-maxfreq.sh apply
+ExecStop=/usr/local/sbin/cpu-maxfreq.sh restore
+
+[Install]
+WantedBy=multi-user.target

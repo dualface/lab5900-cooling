@@ -1,0 +1,12 @@
+stress-ng: info:  [768318] setting to a 3 mins run per stressor
+stress-ng: info:  [768318] dispatching hogs: 32 cpu
+stress-ng: info:  [768318] note: 32 cpus have scaling governors set to powersave and this may impact performance; setting /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor to 'performance' may improve performance
+stress-ng: info:  [768318] stopping 32 stressors
+stress-ng: metrc: [768318] stressor       bogo ops real time  usr time  sys time   bogo ops/s     bogo ops/s
+stress-ng: metrc: [768318]                           (secs)    (secs)    (secs)   (real time) (usr+sys time)
+stress-ng: metrc: [768318] cpu             1973021    122.56   3452.30      3.94     16097.81         570.86
+stress-ng: info:  [768318] skipped: 0
+stress-ng: info:  [768318] passed: 32: cpu (32)
+stress-ng: info:  [768318] failed: 0
+stress-ng: info:  [768318] metrics untrustworthy: 0
+stress-ng: info:  [768318] successful run completed in 2 mins 2.58 secs

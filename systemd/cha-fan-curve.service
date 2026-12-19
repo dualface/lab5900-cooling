@@ -1,0 +1,13 @@
+[Unit]
+Description=CPU_FAN and CHA_FAN1 from CPU Tctl (nct6798 pwm2 and pwm1)
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/cha-fan-curve.sh
+ExecStopPost=/usr/local/sbin/cha-fan-curve.sh --full
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
